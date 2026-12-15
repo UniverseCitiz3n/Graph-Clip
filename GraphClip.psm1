@@ -222,6 +222,9 @@ function Get-JwtInfo {
     } catch {
         return $null
     }
+    if ($claims -isnot [pscustomobject]) {
+        return $null
+    }
 
     $claim = {
         param($name)
@@ -232,17 +235,80 @@ function Get-JwtInfo {
     }
     $expires = $null
     $exp = & $claim 'exp'
-    if ($null -ne $exp) {
-        $expires = [DateTimeOffset]::FromUnixTimeSeconds([long]$exp)
+    $seconds = 0L
+    $invalidExpiry = $null -ne $exp -and (-not [long]::TryParse([string]$exp, [ref]$seconds) -or
+        $seconds -lt -62135596800 -or $seconds -gt 253402300799)
+    if ($null -ne $exp -and -not $invalidExpiry) {
+        $expires = [DateTimeOffset]::FromUnixTimeSeconds($seconds)
     }
-    $user = (& $claim 'upn') ?? (& $claim 'unique_name') ?? (& $claim 'preferred_username') ?? (& $claim 'appid')
+    $upn = (& $claim 'upn') ?? (& $claim 'unique_name') ?? (& $claim 'preferred_username')
+    $user = $upn ?? (& $claim 'appid')
 
     [pscustomobject]@{
-        Audience = & $claim 'aud'
-        User     = $user
-        TenantId = & $claim 'tid'
-        Scopes   = & $claim 'scp'
-        Expires  = $expires
+        Audience      = & $claim 'aud'
+        User          = $user
+        Upn           = $upn
+        TenantId      = & $claim 'tid'
+        Scopes        = & $claim 'scp'
+        Expires       = $expires
+        InvalidExpiry = $invalidExpiry
+    }
+}
+
+function Get-GraphClipTokenStatus {
+    [CmdletBinding()]
+    param(
+        [AllowNull()][AllowEmptyString()][string]$Token,
+        [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Token)) {
+        return $null
+    }
+
+    $info = Get-JwtInfo -Token $Token
+    $upn = if ($info -and $info.Upn -is [string] -and -not [string]::IsNullOrWhiteSpace($info.Upn)) {
+        $info.Upn -replace '[\x00-\x1f\x7f]', ' '
+    } else {
+        'Unavailable'
+    }
+    $tenant = if ($upn -match '^[^@\s]+@([^@\s]+)$') {
+        $Matches[1]
+    } elseif ($info -and $info.TenantId -is [string] -and -not [string]::IsNullOrWhiteSpace($info.TenantId)) {
+        $info.TenantId -replace '[\x00-\x1f\x7f]', ' '
+    } else {
+        'Unavailable'
+    }
+    $expiry = 'Unavailable'
+    $countdown = 'Unavailable'
+    if ($info -and $info.Expires) {
+        $expiry = $info.Expires.LocalDateTime.ToString('yyyy-MM-dd HH:mm:ss')
+        $remaining = $info.Expires - $Now
+        if ($remaining.TotalSeconds -le 0) {
+            $countdown = 'Expired'
+        } else {
+            $duration = [TimeSpan]::FromSeconds([Math]::Ceiling($remaining.TotalSeconds))
+            $countdown = if ($duration.Days -gt 0) {
+                '{0}d {1:00}:{2:00}:{3:00}' -f $duration.Days, $duration.Hours, $duration.Minutes, $duration.Seconds
+            } else {
+                '{0:00}:{1:00}:{2:00}' -f $duration.Hours, $duration.Minutes, $duration.Seconds
+            }
+        }
+    }
+
+    # NotifyIcon.Text is limited to 127 characters; the menu retains the full values.
+    $budget = 127 - ("Tenant Name: `nUPN: `nToken expiration: $expiry").Length
+    $tenantLimit = [Math]::Min($tenant.Length, [int][Math]::Floor($budget / 2))
+    $upnLimit = [Math]::Min($upn.Length, $budget - $tenantLimit)
+    $tenantLimit = [Math]::Min($tenant.Length, $budget - $upnLimit)
+    $shortTenant = if ($tenant.Length -gt $tenantLimit) { $tenant.Substring(0, $tenantLimit - 3) + '...' } else { $tenant }
+    $shortUpn = if ($upn.Length -gt $upnLimit) { $upn.Substring(0, $upnLimit - 3) + '...' } else { $upn }
+
+    [pscustomobject]@{
+        Tenant    = $tenant
+        Upn       = $upn
+        Countdown = $countdown
+        ToolTip   = "Tenant Name: $shortTenant`nUPN: $shortUpn`nToken expiration: $expiry"
     }
 }
 
@@ -401,6 +467,9 @@ function Convert-DevToolsRequest {
         return & $result 'InvalidToken' 'Authorization header is not a valid Bearer token.' $null $null $graphRequests.Count
     }
     $info = Get-JwtInfo -Token $token
+    if ($info -and $info.InvalidExpiry) {
+        return & $result 'InvalidToken' 'Token contains an invalid expiration claim.' $null $null $null $graphRequests.Count
+    }
     if ($info -and $info.Expires -and $info.Expires -le [DateTimeOffset]::UtcNow.AddSeconds(30)) {
         return & $result 'Expired' "Token already expired at $($info.Expires.LocalDateTime.ToString('HH:mm'))." $null $null $graphRequests.Count
     }
@@ -702,7 +771,7 @@ function Show-GraphClipBalloon {
 
 #endregion
 
-Export-ModuleMember -Function ConvertFrom-DevToolsRequest, Format-GraphSnippet, Get-JwtInfo, Test-DevToolsRequestText,
+Export-ModuleMember -Function ConvertFrom-DevToolsRequest, Format-GraphSnippet, Get-JwtInfo, Get-GraphClipTokenStatus, Test-DevToolsRequestText,
 Convert-DevToolsRequest, Get-GraphClipTokenStorage, Set-GraphClipTokenStorage, Get-MsGraphUserToken, Set-MsGraphUserToken,
 Get-MsGraphMachineToken, Set-MsGraphMachineToken, Import-MsGraphMachineToken, Invoke-GraphClipConversion,
 Write-GraphClipLog, Show-GraphClipBalloon

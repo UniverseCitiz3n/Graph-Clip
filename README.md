@@ -57,6 +57,13 @@ token in the generated clipboard text. Windows Clipboard history may retain the 
 request, including its bearer token. Choose the mode that matches your device and account security
 requirements.
 
+For Machine and User storage, hover over the tray icon to see the stored token's UPN and local
+expiration time. The tray menu shows the same details with a live expiration countdown. The tenant
+identifier is the UPN domain, or the tenant ID if no UPN is available; it is not necessarily the
+tenant's display name. Missing claims and opaque tokens are shown as unavailable. Long values may
+be shortened in the Windows tray tooltip but remain complete in the menu. Inline mode does not store
+a token for the tray to display. JWT claims are decoded locally and are not signature-verified.
+
 ## Requirements
 
 - Windows 10 version 1809 or later, or Windows 11 (x64).

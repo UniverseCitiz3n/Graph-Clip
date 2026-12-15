@@ -129,19 +129,41 @@ function Set-ClipboardTextSafe {
 
 function Update-TrayState {
     $enabled = $script:State.Enabled
-    $notifyIcon.Icon = if ($enabled) {
+    $icon = if ($enabled) {
         $iconOn
     } else {
         $iconOff
     }
-    $notifyIcon.Text = if ($enabled) {
+    if ($notifyIcon.Icon -ne $icon) {
+        $notifyIcon.Icon = $icon
+    }
+    $storage = Get-GraphClipTokenStorage
+    $token = switch ($storage) {
+        'Machine' { Get-MsGraphMachineToken }
+        'User' { Get-MsGraphUserToken }
+        'Inline' { $null }
+    }
+    $status = Get-GraphClipTokenStatus -Token $token
+    $tooltip = if ($status) {
+        $status.ToolTip
+    } elseif ($enabled) {
         'GraphClip: watching clipboard'
     } else {
         'GraphClip: paused'
     }
+    if ($notifyIcon.Text -cne $tooltip) {
+        $notifyIcon.Text = $tooltip
+    }
+    foreach ($item in @($tenantItem, $upnItem, $expiryItem, $statusSeparator)) {
+        $item.Visible = $null -ne $status
+    }
+    if ($status) {
+        $tenantItem.Text = "Tenant Name: $($status.Tenant.Replace('&', '&&'))"
+        $upnItem.Text = "UPN: $($status.Upn.Replace('&', '&&'))"
+        $expiryItem.Text = "Token expiration: $($status.Countdown)"
+    }
     $toggleItem.Checked = $enabled
     $restoreItem.Enabled = $null -ne $script:State.Original
-    $storage = Get-GraphClipTokenStorage
     foreach ($mode in $storageItems.Keys) {
         $storageItems[$mode].Checked = $mode -eq $storage
     }
@@ -185,6 +207,13 @@ $iconOn = New-TrayIcon -Color ([System.Drawing.Color]::FromArgb(0, 120, 212))
 $iconOff = New-TrayIcon -Color ([System.Drawing.Color]::FromArgb(128, 128, 128))
 
 $menu = [System.Windows.Forms.ContextMenuStrip]::new()
+$tenantItem = [System.Windows.Forms.ToolStripMenuItem]::new()
+$upnItem = [System.Windows.Forms.ToolStripMenuItem]::new()
+$expiryItem = [System.Windows.Forms.ToolStripMenuItem]::new()
+foreach ($item in @($tenantItem, $upnItem, $expiryItem)) {
+    $item.Enabled = $false
+}
+$statusSeparator = [System.Windows.Forms.ToolStripSeparator]::new()
 $toggleItem = [System.Windows.Forms.ToolStripMenuItem]::new('Convert automatically')
 $toggleItem.CheckOnClick = $true
 $convertNowItem = [System.Windows.Forms.ToolStripMenuItem]::new('Convert clipboard now')
@@ -201,13 +230,15 @@ foreach ($mode in $storageItems.Keys) {
 }
 $logItem = [System.Windows.Forms.ToolStripMenuItem]::new('Open log')
 $exitItem = [System.Windows.Forms.ToolStripMenuItem]::new('Exit')
-$menu.Items.AddRange(@($toggleItem, $convertNowItem, $restoreItem, $storageMenu, [System.Windows.Forms.ToolStripSeparator]::new(), $logItem, $exitItem))
+$menu.Items.AddRange(@($tenantItem, $upnItem, $expiryItem, $statusSeparator, $toggleItem, $convertNowItem, $restoreItem, $storageMenu, [System.Windows.Forms.ToolStripSeparator]::new(), $logItem, $exitItem))
 
 $notifyIcon = [System.Windows.Forms.NotifyIcon]::new()
 $notifyIcon.ContextMenuStrip = $menu
 
 $debounce = [System.Windows.Forms.Timer]::new()
 $debounce.Interval = 150
+$statusTimer = [System.Windows.Forms.Timer]::new()
+$statusTimer.Interval = 1000
 
 $listener = [GraphClip.ClipboardListener]::new()
 
@@ -228,6 +259,12 @@ $listener.add_ClipboardUpdate({
 $debounce.add_Tick({
         $debounce.Stop()
         & $guard { Invoke-ClipboardCheck }
+    })
+$statusTimer.add_Tick({
+        & $guard { Update-TrayState }
+    })
+$menu.add_Opening({
+        & $guard { Update-TrayState }
     })
 $toggleItem.add_Click({
         $script:State.Enabled = $toggleItem.Checked
@@ -276,6 +313,7 @@ $exitItem.add_Click({
     })
 
 Update-TrayState
+$statusTimer.Start()
 $notifyIcon.Visible = $true
 Write-GraphClipLog "Watcher started (pid $PID, enabled=$($script:State.Enabled))"
 
@@ -285,6 +323,8 @@ try {
     Write-GraphClipLog 'Watcher stopped'
     $debounce.Stop()
     $debounce.Dispose()
+    $statusTimer.Stop()
+    $statusTimer.Dispose()
     $listener.Dispose()
     $notifyIcon.Visible = $false
     $notifyIcon.Dispose()

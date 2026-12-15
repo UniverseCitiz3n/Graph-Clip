@@ -3,10 +3,12 @@ BeforeAll {
     Import-Module (Join-Path $PSScriptRoot 'GraphClip.psm1') -Force
 
     function New-FakeJwt {
-        param([int]$ExpOffsetSec = 3600)
+        param([int]$ExpOffsetSec = 3600, [hashtable]$ExtraClaims = @{})
         $encode = { param($o) [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($o | ConvertTo-Json -Compress))).TrimEnd('=').Replace('+', '-').Replace('/', '_') }
         $exp = [DateTimeOffset]::UtcNow.AddSeconds($ExpOffsetSec).ToUnixTimeSeconds()
-        "$(& $encode @{ alg = 'none' }).$(& $encode @{ aud = 'https://graph.microsoft.com'; upn = 'test@contoso.com'; exp = $exp }).fake_sig-1"
+        $claims = @{ aud = 'https://graph.microsoft.com'; upn = 'test@contoso.com'; exp = $exp }
+        foreach ($key in $ExtraClaims.Keys) { $claims[$key] = $ExtraClaims[$key] }
+        "$(& $encode @{ alg = 'none' }).$(& $encode $claims).fake_sig-1"
     }
 
     # Quotes a value like Edge DevTools does for PowerShell: double-quoted, backtick escapes, CR/LF as `r`n.
@@ -187,6 +189,13 @@ Describe 'Convert-DevToolsRequest' {
         $result.Snippet | Should -BeNullOrEmpty
     }
 
+    It 'rejects tokens with malformed expiration claims' {
+        $token = New-FakeJwt -ExtraClaims @{ exp = 'invalid' }
+        $result = Convert-DevToolsRequest -Text (New-DevToolsText -Token "Bearer $token")
+        $result.Status | Should -Be 'InvalidToken'
+        $result.Snippet | Should -BeNullOrEmpty
+    }
+
     It 'ignores arbitrary clipboard text' {
         (Convert-DevToolsRequest -Text 'just some text').Status | Should -Be 'NotDevTools'
         (Convert-DevToolsRequest -Text '').Status | Should -Be 'NotDevTools'
@@ -248,6 +257,114 @@ Describe 'Get-JwtInfo' {
     }
     It 'returns null for opaque tokens' {
         Get-JwtInfo -Token 'Bearer abc.def' | Should -BeNullOrEmpty
+    }
+    It 'treats invalid expiration claims as unavailable' {
+        (Get-JwtInfo -Token (New-FakeJwt -ExtraClaims @{ exp = 'invalid' })).Expires | Should -BeNullOrEmpty
+        (Get-JwtInfo -Token (New-FakeJwt -ExtraClaims @{ exp = 253402300800 })).Expires | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'Get-GraphClipTokenStatus' {
+    It 'shows the UPN domain and a live countdown with local expiry' {
+        $token = New-FakeJwt
+        $expiry = (Get-JwtInfo -Token $token).Expires
+        $status = Get-GraphClipTokenStatus -Token $token -Now $expiry.AddSeconds(-3661)
+        $status.Tenant | Should -Be 'contoso.com'
+        $status.Upn | Should -Be 'test@contoso.com'
+        $status.Countdown | Should -Be '01:01:01'
+        $status.ToolTip | Should -Match ([regex]::Escape($expiry.LocalDateTime.ToString('yyyy-MM-dd HH:mm:ss')))
+        (Get-GraphClipTokenStatus -Token $token -Now $expiry.AddSeconds(-3660)).Countdown | Should -Be '01:01:00'
+        (Get-GraphClipTokenStatus -Token $token -Now $expiry).Countdown | Should -Be 'Expired'
+    }
+
+    It 'uses the tenant ID when a UPN is unavailable and handles opaque tokens' {
+        $token = New-FakeJwt -ExtraClaims @{ upn = $null; tid = 'tenant-id'; appid = 'app-id' }
+        $status = Get-GraphClipTokenStatus -Token $token
+        $status.Tenant | Should -Be 'tenant-id'
+        $status.Upn | Should -Be 'Unavailable'
+        $opaque = Get-GraphClipTokenStatus -Token 'Bearer opaque'
+        $opaque.Tenant | Should -Be 'Unavailable'
+        $opaque.Upn | Should -Be 'Unavailable'
+        $opaque.Countdown | Should -Be 'Unavailable'
+        Get-GraphClipTokenStatus -Token $null | Should -BeNullOrEmpty
+    }
+
+    It 'keeps long values in the menu but fits the tray tooltip limit' {
+        $upn = ('a' * 110) + '@' + ('b' * 80) + '.com'
+        $status = Get-GraphClipTokenStatus -Token (New-FakeJwt -ExtraClaims @{ upn = $upn })
+        $status.Upn | Should -BeExactly $upn
+        $status.Tenant | Should -BeExactly (('b' * 80) + '.com')
+        $status.ToolTip.Length | Should -BeLessOrEqual 127
+        $status.ToolTip | Should -Match 'Tenant Name: .*\.\.\.'
+        $status.ToolTip | Should -Match 'UPN: .*\.\.\.'
+        $status.ToolTip | Should -Match 'Token expiration: '
+    }
+
+    It 'shows multi-day and unknown expiration values' {
+        $token = New-FakeJwt
+        $expiry = (Get-JwtInfo -Token $token).Expires
+        (Get-GraphClipTokenStatus -Token $token -Now $expiry.AddSeconds(-90061)).Countdown | Should -Be '1d 01:01:01'
+        (Get-GraphClipTokenStatus -Token (New-FakeJwt -ExtraClaims @{ exp = 'invalid' })).Countdown | Should -Be 'Unavailable'
+    }
+}
+
+Describe 'Tray token status' {
+    It 'updates real tray controls when the stored token and storage mode change' {
+        Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+        $tokens = $null
+        $errors = $null
+        $watcher = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PSScriptRoot 'GraphClip-Watcher.ps1'), [ref]$tokens, [ref]$errors)
+        $update = $watcher.Find({
+                param($node)
+                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Update-TrayState'
+            }, $false)
+        Invoke-Expression $update.Extent.Text
+        $script:State = @{ Enabled = $true; Original = $null }
+        $script:testStorage = 'User'
+        $script:testToken = $null
+        function Get-GraphClipTokenStorage { $script:testStorage }
+        function Get-MsGraphUserToken { $script:testToken }
+        function Get-MsGraphMachineToken { $script:testToken }
+
+        $iconOn = [System.Drawing.SystemIcons]::Information
+        $iconOff = [System.Drawing.SystemIcons]::Warning
+        $notifyIcon = [System.Windows.Forms.NotifyIcon]::new()
+        $menu = [System.Windows.Forms.ContextMenuStrip]::new()
+        $tenantItem = [System.Windows.Forms.ToolStripMenuItem]::new()
+        $upnItem = [System.Windows.Forms.ToolStripMenuItem]::new()
+        $expiryItem = [System.Windows.Forms.ToolStripMenuItem]::new()
+        $statusSeparator = [System.Windows.Forms.ToolStripSeparator]::new()
+        $toggleItem = [System.Windows.Forms.ToolStripMenuItem]::new()
+        $restoreItem = [System.Windows.Forms.ToolStripMenuItem]::new()
+        $storageItems = @{
+            User    = [System.Windows.Forms.ToolStripMenuItem]::new()
+            Machine = [System.Windows.Forms.ToolStripMenuItem]::new()
+            Inline  = [System.Windows.Forms.ToolStripMenuItem]::new()
+        }
+        $menu.Items.AddRange(@($tenantItem, $upnItem, $expiryItem, $statusSeparator, $toggleItem, $restoreItem))
+        try {
+            Update-TrayState
+            $tenantItem.Available | Should -BeFalse
+            $notifyIcon.Text | Should -Be 'GraphClip: watching clipboard'
+
+            $upn = ('a' * 110) + '@' + ('b' * 80) + '.com'
+            $script:testToken = New-FakeJwt -ExtraClaims @{ upn = $upn }
+            Update-TrayState
+            $tenantItem.Available | Should -BeTrue
+            $upnItem.Text | Should -BeExactly "UPN: $upn"
+            $notifyIcon.Text.Length | Should -BeLessOrEqual 127
+            $expiryItem.Text | Should -Match '^Token expiration: 0[01]:[0-5]\d:[0-5]\d$'
+
+            $script:testStorage = 'Inline'
+            Update-TrayState
+            $tenantItem.Available | Should -BeFalse
+            $notifyIcon.Text | Should -Be 'GraphClip: watching clipboard'
+        } finally {
+            $notifyIcon.Dispose()
+            $menu.Dispose()
+            foreach ($item in $storageItems.Values) { $item.Dispose() }
+        }
     }
 }
 
