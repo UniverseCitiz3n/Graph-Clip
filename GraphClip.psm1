@@ -4,16 +4,17 @@
     GraphClip core: turns DevTools "Copy as PowerShell" output into a clean Invoke-RestMethod snippet.
 .DESCRIPTION
     Clipboard text is only parsed (AST) and never executed. The token storage mode (Machine, User or
-    Inline) is a per-user setting: Machine/User store the bearer token in the MSGRAPH_TOKEN environment
-    variable of that scope and reference it from the snippet; Inline writes the token into the snippet.
+    Inline) is a per-user setting: Machine/User store up to three bearer tokens in environment
+    variables of that scope and reference the appropriate variable; Inline writes the token into the snippet.
 #>
 
 Set-StrictMode -Version Latest
 
 $script:TokenVariableName = 'MSGRAPH_TOKEN'
+$script:TokenVariableNames = 'MSGRAPH_TOKEN', 'MSGRAPH_TOKEN_2', 'MSGRAPH_TOKEN_3'
+$script:TokenOrderVariableName = 'MSGRAPH_TOKEN_ORDER'
 $script:TokenStorageModes = 'Machine', 'User', 'Inline'
 $script:DefaultTokenStorage = 'Machine'
-$script:TaskName = 'GraphClip-SetToken'
 $script:AppDataDir = Join-Path $env:LOCALAPPDATA 'GraphClip'
 $script:PendingTokenPath = Join-Path $script:AppDataDir 'pending.token'
 $script:SettingsPath = Join-Path $script:AppDataDir 'settings.json'
@@ -362,6 +363,8 @@ function Format-GraphSnippet {
         [string]$Cmdlet = 'Invoke-RestMethod',
         [ValidateSet('Machine', 'User', 'Inline')]
         [string]$TokenStorage = $script:DefaultTokenStorage,
+        [ValidateSet('MSGRAPH_TOKEN', 'MSGRAPH_TOKEN_2', 'MSGRAPH_TOKEN_3')]
+        [string]$TokenVariableName = $script:TokenVariableName,
         [string]$Token
     )
 
@@ -394,7 +397,7 @@ function Format-GraphSnippet {
         }
         ConvertTo-SingleQuotedLiteral -Value $Token
     } else {
-        "[Environment]::GetEnvironmentVariable('$script:TokenVariableName', '$TokenStorage')"
+        "[Environment]::GetEnvironmentVariable('$TokenVariableName', '$TokenStorage')"
     }
     $headerLines.Add("    Authorization = $authorization")
     foreach ($name in $Request.Headers.Keys) {
@@ -431,7 +434,9 @@ function Convert-DevToolsRequest {
         [ValidateSet('Invoke-RestMethod', 'Invoke-RecurenceRestMethod')]
         [string]$Cmdlet = 'Invoke-RestMethod',
         [ValidateSet('Machine', 'User', 'Inline')]
-        [string]$TokenStorage = $script:DefaultTokenStorage
+        [string]$TokenStorage = $script:DefaultTokenStorage,
+        [ValidateSet('MSGRAPH_TOKEN', 'MSGRAPH_TOKEN_2', 'MSGRAPH_TOKEN_3')]
+        [string]$TokenVariableName = $script:TokenVariableName
     )
 
     $result = {
@@ -474,7 +479,7 @@ function Convert-DevToolsRequest {
         return & $result 'Expired' "Token already expired at $($info.Expires.LocalDateTime.ToString('HH:mm'))." $null $null $graphRequests.Count
     }
 
-    $snippet = ($graphRequests | ForEach-Object { Format-GraphSnippet -Request $_ -Cmdlet $Cmdlet -TokenStorage $TokenStorage -Token $token }) -join ([Environment]::NewLine * 2)
+    $snippet = ($graphRequests | ForEach-Object { Format-GraphSnippet -Request $_ -Cmdlet $Cmdlet -TokenStorage $TokenStorage -TokenVariableName $TokenVariableName -Token $token }) -join ([Environment]::NewLine * 2)
     & $result 'Converted' 'Converted.' $snippet $token $info $graphRequests.Count
 }
 
@@ -519,26 +524,88 @@ function Set-GraphClipTokenStorage {
 function Get-MsGraphUserToken {
     [CmdletBinding()]
     param()
-    [Environment]::GetEnvironmentVariable($script:TokenVariableName, 'User')
+    Get-GraphClipLatestToken -Scope User
+}
+
+function Get-GraphClipEnvironmentVariable {
+    param([string]$Name, [string]$Scope)
+    [Environment]::GetEnvironmentVariable($Name, $Scope)
+}
+
+function Set-GraphClipEnvironmentVariable {
+    param([string]$Name, [string]$Value, [string]$Scope)
+    [Environment]::SetEnvironmentVariable($Name, $Value, $Scope)
+}
+
+function Get-GraphClipTokenOrder {
+    param([string]$Scope)
+    $value = Get-GraphClipEnvironmentVariable -Name $script:TokenOrderVariableName -Scope $Scope
+    $order = @(if ($value) { $value -split ',' })
+    if (@($order | Where-Object { $_ -cnotin $script:TokenVariableNames }).Count -or
+        @($order | Select-Object -Unique).Count -ne $order.Count) {
+        throw "Invalid token cache order in $Scope environment."
+    }
+    # Existing installations may have a token before cache metadata was introduced.
+    foreach ($name in $script:TokenVariableNames) {
+        if ($name -cnotin $order -and (Get-GraphClipEnvironmentVariable -Name $name -Scope $Scope)) {
+            $order = @($name) + $order
+        }
+    }
+    $order
+}
+
+function Get-GraphClipLatestToken {
+    param([string]$Scope)
+    $order = @(Get-GraphClipTokenOrder -Scope $Scope)
+    for ($i = $order.Count - 1; $i -ge 0; $i--) {
+        $token = Get-GraphClipEnvironmentVariable -Name $order[$i] -Scope $Scope
+        if ($token) { return $token }
+    }
+}
+
+function Get-GraphClipTokenVariable {
+    param([string]$Token, [string]$Scope)
+    foreach ($name in $script:TokenVariableNames) {
+        if ((Get-GraphClipEnvironmentVariable -Name $name -Scope $Scope) -ceq $Token) {
+            return $name
+        }
+    }
+}
+
+function Set-GraphClipCachedToken {
+    param([string]$Token, [string]$Scope)
+    $existing = Get-GraphClipTokenVariable -Token $Token -Scope $Scope
+    if ($existing) {
+        return [pscustomobject]@{ Status = 'Unchanged'; Message = 'Token already cached.'; VariableName = $existing }
+    }
+    $order = @(Get-GraphClipTokenOrder -Scope $Scope | Where-Object {
+            Get-GraphClipEnvironmentVariable -Name $_ -Scope $Scope
+        })
+    $name = @($script:TokenVariableNames | Where-Object { $_ -cnotin $order } | Select-Object -First 1)
+    if ($name.Count) {
+        $name = $name[0]
+    } else {
+        $name = $order[0]
+        $order = @($order | Where-Object { $_ -cne $name })
+    }
+    Set-GraphClipEnvironmentVariable -Name $name -Value $Token -Scope $Scope
+    $order += $name
+    Set-GraphClipEnvironmentVariable -Name $script:TokenOrderVariableName -Value ($order -join ',') -Scope $Scope
+    [pscustomobject]@{ Status = 'Updated'; Message = 'Token saved to environment cache.'; VariableName = $name }
 }
 
 function Set-MsGraphUserToken {
     <#
     .SYNOPSIS
-        Stores the token in the current user's MSGRAPH_TOKEN environment variable.
+        Stores the token in the current user's environment cache.
     .OUTPUTS
         Status: Unchanged | Updated | Error
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$Token)
 
-    if ((Get-MsGraphUserToken) -ceq $Token) {
-        return [pscustomobject]@{ Status = 'Unchanged'; Message = 'Token already up to date.' }
-    }
-
     try {
-        [Environment]::SetEnvironmentVariable($script:TokenVariableName, $Token, 'User')
-        [pscustomobject]@{ Status = 'Updated'; Message = 'Token saved to the current user environment.' }
+        Set-GraphClipCachedToken -Token $Token -Scope User
     } catch {
         [pscustomobject]@{ Status = 'Error'; Message = $_.Exception.Message }
     }
@@ -547,7 +614,7 @@ function Set-MsGraphUserToken {
 function Get-MsGraphMachineToken {
     [CmdletBinding()]
     param()
-    [Environment]::GetEnvironmentVariable($script:TokenVariableName, 'Machine')
+    Get-GraphClipLatestToken -Scope Machine
 }
 
 function Test-GraphClipElevated {
@@ -559,7 +626,7 @@ function Import-MsGraphMachineToken {
     <#
     .SYNOPSIS
         Elevated half of Set-MsGraphMachineToken: moves a validated token from a pending file into the
-        MSGRAPH_TOKEN machine variable. Accepts nothing but a strictly formatted "Bearer <token>" value.
+        machine environment cache. Accepts nothing but a strictly formatted "Bearer <token>" value.
     #>
     [CmdletBinding()]
     param([Parameter(Mandatory)][string]$PendingPath)
@@ -581,7 +648,7 @@ function Import-MsGraphMachineToken {
     if ($token -notmatch $script:BearerPattern -or $token.Length -gt 16000) {
         throw 'Pending token has an invalid format.'
     }
-    [Environment]::SetEnvironmentVariable($script:TokenVariableName, $token, 'Machine')
+    $null = Set-GraphClipCachedToken -Token $token -Scope Machine
 }
 
 function Get-MachineTokenElevationArgument {
@@ -598,12 +665,11 @@ function Get-MachineTokenElevationArgument {
 function Set-MsGraphMachineToken {
     <#
     .SYNOPSIS
-        Stores the token in the MSGRAPH_TOKEN machine variable.
+        Stores the token in the machine environment cache.
     .DESCRIPTION
         Writing a machine variable requires administrator rights. In order of preference this:
           1. writes directly when the current process is already elevated;
-          2. runs the GraphClip-SetToken scheduled task when it exists (pre-MSI installations, no prompt);
-          3. starts an elevated PowerShell through a UAC prompt.
+          2. starts an elevated PowerShell through a UAC prompt.
     .OUTPUTS
         Status: Unchanged | Updated | Timeout | Error
     #>
@@ -611,45 +677,36 @@ function Set-MsGraphMachineToken {
     param(
         [Parameter(Mandatory)][string]$Token,
         [string]$PendingPath = $script:PendingTokenPath,
-        [string]$TaskName = $script:TaskName,
         [int]$TimeoutSec = 10
     )
 
-    if ((Get-MsGraphMachineToken) -ceq $Token) {
-        return [pscustomobject]@{ Status = 'Unchanged'; Message = 'Token already up to date.' }
-    }
     if ($Token -notmatch $script:BearerPattern -or $Token.Length -gt 16000) {
         return [pscustomobject]@{ Status = 'Error'; Message = 'Token has an invalid format.' }
     }
 
     try {
+        $existing = Get-GraphClipTokenVariable -Token $Token -Scope Machine
+        if ($existing) {
+            return [pscustomobject]@{ Status = 'Unchanged'; Message = 'Token already cached.'; VariableName = $existing }
+        }
         if (Test-GraphClipElevated) {
-            [Environment]::SetEnvironmentVariable($script:TokenVariableName, $Token, 'Machine')
-            return [pscustomobject]@{ Status = 'Updated'; Message = 'Token saved to machine variable.' }
+            return Set-GraphClipCachedToken -Token $Token -Scope Machine
         }
 
         New-Item -ItemType Directory -Path (Split-Path $PendingPath) -Force | Out-Null
         [IO.File]::WriteAllText($PendingPath, $Token, [Text.UTF8Encoding]::new($false))
 
-        # schtasks.exe is far faster than the ScheduledTasks CIM cmdlets (~0.1 s vs several seconds).
-        $null = & schtasks.exe /Query /TN $TaskName 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            $null = & schtasks.exe /Run /TN $TaskName 2>&1
-            if ($LASTEXITCODE -ne 0) {
-                return [pscustomobject]@{ Status = 'Error'; Message = "Could not start scheduled task '$TaskName'." }
-            }
-        } else {
-            $process = Start-Process -FilePath ([Environment]::ProcessPath) -Verb RunAs -WindowStyle Hidden -Wait -PassThru `
-                -ArgumentList (Get-MachineTokenElevationArgument -PendingPath $PendingPath)
-            if ($process.ExitCode -ne 0) {
-                return [pscustomobject]@{ Status = 'Error'; Message = "Elevated token update failed (exit code $($process.ExitCode))." }
-            }
+        $process = Start-Process -FilePath ([Environment]::ProcessPath) -Verb RunAs -WindowStyle Hidden -Wait -PassThru `
+            -ArgumentList (Get-MachineTokenElevationArgument -PendingPath $PendingPath)
+        if ($process.ExitCode -ne 0) {
+            return [pscustomobject]@{ Status = 'Error'; Message = "Elevated token update failed (exit code $($process.ExitCode))." }
         }
 
         $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
         while ([DateTime]::UtcNow -lt $deadline) {
-            if ((Get-MsGraphMachineToken) -ceq $Token) {
-                return [pscustomobject]@{ Status = 'Updated'; Message = 'Token saved to machine variable.' }
+            $name = Get-GraphClipTokenVariable -Token $Token -Scope Machine
+            if ($name -and (Get-MsGraphMachineToken) -ceq $Token) {
+                return [pscustomobject]@{ Status = 'Updated'; Message = 'Token saved to machine variable.'; VariableName = $name }
             }
             Start-Sleep -Milliseconds 200
         }
@@ -707,9 +764,16 @@ function Invoke-GraphClipConversion {
 
     if ($saved.Status -in 'Updated', 'Unchanged', 'Inline') {
         $level = 'Info'
+        if ($TokenStorage -ne 'Inline' -and $saved.VariableName -ne $script:TokenVariableName) {
+            $rendered = Convert-DevToolsRequest -Text $Text -Cmdlet $Cmdlet -TokenStorage $TokenStorage -TokenVariableName $saved.VariableName
+            if ($rendered.Status -ne 'Converted') {
+                return [pscustomobject]@{ Success = $false; Level = 'Warning'; Message = $rendered.Message; Snippet = $null; Status = $rendered.Status }
+            }
+            $converted.Snippet = $rendered.Snippet
+        }
         $message = switch ($TokenStorage) {
-            'Machine' { "Ready$suffix. Token saved in machine variable $script:TokenVariableName." }
-            'User' { "Ready$suffix. Token saved in user variable $script:TokenVariableName." }
+            'Machine' { "Ready$suffix. Token saved in machine variable $($saved.VariableName)." }
+            'User' { "Ready$suffix. Token saved in user variable $($saved.VariableName)." }
             'Inline' { "Ready$suffix. Token embedded in the snippet." }
         }
     } else {

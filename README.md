@@ -48,16 +48,25 @@ Choose a mode from the tray menu. The selection is saved per user in
 
 | Mode | Generated command | Storage | Admin rights |
 |---|---|---|---|
-| **Machine** (default) | Reads `MSGRAPH_TOKEN` from the machine environment | Machine environment variable | Required to set |
-| **User** | Reads `MSGRAPH_TOKEN` from the user environment | User environment variable | Not required |
+| **Machine** (default) | Reads the token's machine environment variable | Machine environment variables | Required to set |
+| **User** | Reads the token's user environment variable | User environment variables | Not required |
 | **Inline** | Includes the bearer token directly in the command | Clipboard command only | Not required |
+
+Machine and User each retain up to three distinct tokens, in `MSGRAPH_TOKEN`,
+`MSGRAPH_TOKEN_2`, and `MSGRAPH_TOKEN_3`. Existing `MSGRAPH_TOKEN` values are preserved as
+the first cached token. Each generated command references its token's slot. When a fourth
+distinct token is saved in the same scope, it replaces the oldest token, so older commands
+using that slot will use the replacement token. `MSGRAPH_TOKEN_ORDER` records the slot order.
+Inline mode does not cache tokens.
+Saving a new machine token from a non-elevated session requires a UAC prompt; legacy
+`GraphClip-SetToken` scheduled tasks are not used because they may overwrite the first slot.
 
 Machine environment variables can be read by every local account on the device. Inline mode puts the
 token in the generated clipboard text. Windows Clipboard history may retain the original copied
 request, including its bearer token. Choose the mode that matches your device and account security
 requirements.
 
-For Machine and User storage, hover over the tray icon to see the stored token's UPN and local
+For Machine and User storage, hover over the tray icon to see the most recently stored token's UPN and local
 expiration time. The tray menu shows the same details with a live expiration countdown. The tenant
 identifier is the UPN domain, or the tenant ID if no UPN is available; it is not necessarily the
 tenant's display name. Missing claims and opaque tokens are shown as unavailable. Long values may

@@ -5,7 +5,7 @@
 .DESCRIPTION
     Listens for clipboard changes (WM_CLIPBOARDUPDATE, no polling). When the new text is a Microsoft Graph
     DevTools request it is replaced with a clean Invoke-RestMethod snippet. Depending on the token storage
-    setting the bearer token is stored in the machine or user MSGRAPH_TOKEN environment variable, or written
+    setting the bearer token is stored in a machine or user environment variable, or written
     into the snippet. Anything else is left alone.
     Tray menu: enable/disable, convert now, restore the original clipboard text, token storage, open the log, exit.
     Run with: pwsh -NoProfile -STA -WindowStyle Hidden -File GraphClip-Watcher.ps1
