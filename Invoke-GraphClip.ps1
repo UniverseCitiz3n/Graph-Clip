@@ -3,7 +3,7 @@
 .SYNOPSIS
     Hotkey entry point: clipboard (DevTools "Copy as PowerShell") -> clean Invoke-RestMethod snippet in the clipboard.
 .DESCRIPTION
-    Stores the bearer token according to the token storage setting (machine or user MSGRAPH_TOKEN environment
+    Stores the bearer token according to the token storage setting (machine or user environment
     variable, or inline in the snippet). The clipboard is left untouched
     when the text is not a Microsoft Graph DevTools request.
     Run with: pwsh -NoProfile -STA -File Invoke-GraphClip.ps1

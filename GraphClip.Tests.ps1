@@ -368,18 +368,95 @@ Describe 'Tray token status' {
     }
 }
 
-Describe 'Set-MsGraphUserToken' {
-    It 'writes to the current user scope without changing the machine variable' {
-        $originalUser = [Environment]::GetEnvironmentVariable('MSGRAPH_TOKEN', 'User')
-        $originalMachine = [Environment]::GetEnvironmentVariable('MSGRAPH_TOKEN', 'Machine')
-        try {
-            $result = Set-MsGraphUserToken -Token 'Bearer test.value.x'
-            $result.Status | Should -Be 'Updated'
-            [Environment]::GetEnvironmentVariable('MSGRAPH_TOKEN', 'User') | Should -Be 'Bearer test.value.x'
-            [Environment]::GetEnvironmentVariable('MSGRAPH_TOKEN', 'Machine') | Should -Be $originalMachine
-        } finally {
-            [Environment]::SetEnvironmentVariable('MSGRAPH_TOKEN', $originalUser, 'User')
+Describe 'Token environment cache' {
+    BeforeEach {
+        $global:GraphClipTestEnvironment = @{ User = @{}; Machine = @{} }
+        Mock -ModuleName GraphClip Get-GraphClipEnvironmentVariable {
+            param($Name, $Scope)
+            $global:GraphClipTestEnvironment[$Scope][$Name]
         }
+        Mock -ModuleName GraphClip Set-GraphClipEnvironmentVariable {
+            param($Name, $Value, $Scope)
+            $global:GraphClipTestEnvironment[$Scope][$Name] = $Value
+        }
+        Mock -ModuleName GraphClip Test-GraphClipElevated { $true }
+    }
+    AfterEach { Remove-Variable -Name GraphClipTestEnvironment -Scope Global -ErrorAction SilentlyContinue }
+
+    It 'retains three distinct tokens per scope, reuses duplicates, and replaces the oldest' {
+        foreach ($scope in 'User', 'Machine') {
+            $names = foreach ($token in 'Bearer a', 'Bearer b', 'Bearer c') {
+                if ($scope -eq 'User') { (Set-MsGraphUserToken $token).VariableName }
+                else { (Set-MsGraphMachineToken $token).VariableName }
+            }
+            $names | Should -Be @('MSGRAPH_TOKEN', 'MSGRAPH_TOKEN_2', 'MSGRAPH_TOKEN_3')
+            $duplicate = if ($scope -eq 'User') { Set-MsGraphUserToken 'Bearer b' }
+            else { Set-MsGraphMachineToken 'Bearer b' }
+            $duplicate.Status | Should -Be 'Unchanged'
+            $duplicate.VariableName | Should -Be 'MSGRAPH_TOKEN_2'
+            $new = if ($scope -eq 'User') { Set-MsGraphUserToken 'Bearer d' }
+            else { Set-MsGraphMachineToken 'Bearer d' }
+            $new.VariableName | Should -Be 'MSGRAPH_TOKEN'
+            InModuleScope GraphClip -Parameters @{ Scope = $scope } {
+                param($Scope)
+                $global:GraphClipTestEnvironment[$Scope]['MSGRAPH_TOKEN'] | Should -BeExactly 'Bearer d'
+                $global:GraphClipTestEnvironment[$Scope]['MSGRAPH_TOKEN_2'] | Should -BeExactly 'Bearer b'
+                $global:GraphClipTestEnvironment[$Scope]['MSGRAPH_TOKEN_3'] | Should -BeExactly 'Bearer c'
+                $global:GraphClipTestEnvironment[$Scope]['MSGRAPH_TOKEN_ORDER'] | Should -BeExactly 'MSGRAPH_TOKEN_2,MSGRAPH_TOKEN_3,MSGRAPH_TOKEN'
+            }
+        }
+        (Get-MsGraphUserToken) | Should -BeExactly 'Bearer d'
+        (Get-MsGraphMachineToken) | Should -BeExactly 'Bearer d'
+        (Set-MsGraphUserToken 'Bearer e').VariableName | Should -Be 'MSGRAPH_TOKEN_2'
+        (Get-MsGraphUserToken) | Should -BeExactly 'Bearer e'
+        (Get-MsGraphMachineToken) | Should -BeExactly 'Bearer d'
+    }
+
+    It 'preserves an existing token and isolates the other scope' {
+        $global:GraphClipTestEnvironment.User['MSGRAPH_TOKEN'] = 'Bearer existing'
+        $result = Set-MsGraphUserToken 'Bearer new'
+        $result.VariableName | Should -Be 'MSGRAPH_TOKEN_2'
+        InModuleScope GraphClip {
+            $global:GraphClipTestEnvironment.User['MSGRAPH_TOKEN'] | Should -BeExactly 'Bearer existing'
+            $global:GraphClipTestEnvironment.Machine.Count | Should -Be 0
+        }
+    }
+
+    It 'uses the assigned slot in generated commands' {
+        $first = Invoke-GraphClipConversion -Text (New-DevToolsText -Token 'Bearer a') -TokenStorage User
+        $second = Invoke-GraphClipConversion -Text (New-DevToolsText -Token 'Bearer b') -TokenStorage User
+        $again = Invoke-GraphClipConversion -Text (New-DevToolsText -Token 'Bearer a') -TokenStorage User
+        $machine = Invoke-GraphClipConversion -Text (New-DevToolsText -Token 'Bearer a') -TokenStorage Machine
+        $first.Snippet | Should -Match "GetEnvironmentVariable\('MSGRAPH_TOKEN', 'User'\)"
+        $second.Snippet | Should -Match "GetEnvironmentVariable\('MSGRAPH_TOKEN_2', 'User'\)"
+        $again.Snippet | Should -Match "GetEnvironmentVariable\('MSGRAPH_TOKEN', 'User'\)"
+        $machine.Snippet | Should -Match "GetEnvironmentVariable\('MSGRAPH_TOKEN', 'Machine'\)"
+    }
+
+    It 'imports an elevated machine token into the next cache slot' {
+        $global:GraphClipTestEnvironment.Machine['MSGRAPH_TOKEN'] = 'Bearer existing'
+        $pendingPath = Join-Path $TestDrive 'AppData\Local\GraphClip\pending.token'
+        $null = New-Item -ItemType Directory -Path (Split-Path $pendingPath) -Force
+        Set-Content -LiteralPath $pendingPath -Value 'Bearer new'
+        Import-MsGraphMachineToken -PendingPath $pendingPath
+        $global:GraphClipTestEnvironment.Machine['MSGRAPH_TOKEN'] | Should -BeExactly 'Bearer existing'
+        $global:GraphClipTestEnvironment.Machine['MSGRAPH_TOKEN_2'] | Should -BeExactly 'Bearer new'
+        $pendingPath | Should -Not -Exist
+    }
+
+    It 'does not alter a request body containing an environment-variable expression' {
+        $null = Invoke-GraphClipConversion -Text (New-DevToolsText -Token 'Bearer a') -TokenStorage User
+        $body = "[Environment]::GetEnvironmentVariable('MSGRAPH_TOKEN', 'User')"
+        $result = Invoke-GraphClipConversion -Text (New-DevToolsText -Token 'Bearer b' -Method POST -Body $body) -TokenStorage User
+        $result.Snippet | Should -Match "Authorization = \[Environment\]::GetEnvironmentVariable\('MSGRAPH_TOKEN_2', 'User'\)"
+        $result.Snippet.Contains("GetEnvironmentVariable(''MSGRAPH_TOKEN'', ''User'')") | Should -BeTrue
+    }
+
+    It 'reports invalid cache metadata instead of overwriting tokens' {
+        $global:GraphClipTestEnvironment.User['MSGRAPH_TOKEN_ORDER'] = 'unexpected'
+        $result = Set-MsGraphUserToken 'Bearer a'
+        $result.Status | Should -Be 'Error'
+        $result.Message | Should -Match 'Invalid token cache order'
     }
 }
 
@@ -436,8 +513,8 @@ Describe 'Invoke-GraphClipConversion' {
     }
 
     It 'stores the token in the variable of the saved storage mode' {
-        Mock -ModuleName GraphClip Set-MsGraphMachineToken { [pscustomobject]@{ Status = 'Updated'; Message = 'ok' } }
-        Mock -ModuleName GraphClip Set-MsGraphUserToken { [pscustomobject]@{ Status = 'Updated'; Message = 'ok' } }
+        Mock -ModuleName GraphClip Set-MsGraphMachineToken { [pscustomobject]@{ Status = 'Updated'; Message = 'ok'; VariableName = 'MSGRAPH_TOKEN' } }
+        Mock -ModuleName GraphClip Set-MsGraphUserToken { [pscustomobject]@{ Status = 'Updated'; Message = 'ok'; VariableName = 'MSGRAPH_TOKEN' } }
         Set-GraphClipTokenStorage -Mode Machine
         (Invoke-GraphClipConversion -Text (New-DevToolsText)).Message | Should -Match 'machine variable'
         Should -Invoke -ModuleName GraphClip Set-MsGraphMachineToken -Times 1 -Exactly
@@ -459,7 +536,7 @@ Describe 'Invoke-GraphClipConversion' {
     }
 
     It 'returns a snippet and an Info message when the token was saved' {
-        Mock -ModuleName GraphClip Set-MsGraphUserToken { [pscustomobject]@{ Status = 'Updated'; Message = 'ok' } }
+        Mock -ModuleName GraphClip Set-MsGraphUserToken { [pscustomobject]@{ Status = 'Updated'; Message = 'ok'; VariableName = 'MSGRAPH_TOKEN' } }
         $result = Invoke-GraphClipConversion -Text (New-DevToolsText) -TokenStorage User
         $result.Success | Should -BeTrue
         $result.Level | Should -Be 'Info'
