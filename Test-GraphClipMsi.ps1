@@ -114,7 +114,7 @@ function Test-ProductRegistered {
 }
 
 function Invoke-WatcherLaunchCheck {
-    param([Parameter(Mandatory)][string]$InstallDirectory)
+    param([Parameter(Mandatory)][string]$InstallDirectory, [switch]$LeaveRunning)
     if ($SkipAppLaunch -or -not [Environment]::UserInteractive) {
         Write-Warning 'Watcher startup check skipped because no interactive user session is available.'
         return
@@ -140,9 +140,10 @@ function Invoke-WatcherLaunchCheck {
             throw 'GraphClip watcher was not running 3 seconds after GraphClip.exe started it.'
         }
         Write-Host "Watcher startup check: OK ($($watcher.ExecutablePath))"
+        if ($LeaveRunning) { $watcher }
     } finally {
         $launcher.Dispose()
-        if ($watcher) {
+        if ($watcher -and -not $LeaveRunning) {
             Stop-Process -Id $watcher.ProcessId -ErrorAction SilentlyContinue
         }
     }
@@ -169,6 +170,8 @@ function Assert-ShortcutTarget {
     }
 }
 
+$testWatcher = $null
+$unrelatedProcess = $null
 try {
     if ($Version -notmatch '^\d+\.\d+\.\d+$' -or
         @($Version.Split('.') | Where-Object { [int]$_ -gt 255 }).Count -gt 0) {
@@ -222,7 +225,11 @@ try {
         throw "Installed Apps InstallLocation is '$arpLocation' instead of $expectedInstallDir."
     }
     Write-Host 'Silent install check: OK'
-    Invoke-WatcherLaunchCheck -InstallDirectory $expectedInstallDir
+    $testWatcher = Invoke-WatcherLaunchCheck -InstallDirectory $expectedInstallDir -LeaveRunning
+    if ($testWatcher) {
+        $unrelatedProcess = Start-Process -FilePath ([Environment]::ProcessPath) -WindowStyle Hidden -PassThru `
+            -ArgumentList '-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 180'
+    }
 
     $parts = @($Version.Split('.') | ForEach-Object { [int]$_ })
     if ($parts[2] -lt 255) {
@@ -266,6 +273,26 @@ try {
     if ($oldProductRegistered -or -not $upgradeProductRegistered -or -not $watcherInstalled) {
         throw 'Major upgrade did not replace the previous product registration.'
     }
+    if ($testWatcher) {
+        $previousId = $testWatcher.ProcessId
+        $sessionId = $testWatcher.SessionId
+        $watcherScript = Join-Path $expectedInstallDir 'GraphClip-Watcher.ps1'
+        $testWatcher = Get-CimInstance Win32_Process -Filter "Name = 'pwsh.exe'" |
+            Where-Object { $_.SessionId -eq $sessionId -and $_.CommandLine -like "*$watcherScript*" } |
+            Select-Object -First 1
+        if (-not $testWatcher -or $testWatcher.ProcessId -eq $previousId -or
+            (Get-Process -Id $previousId -ErrorAction SilentlyContinue)) {
+            throw 'Upgrade did not replace the running watcher in the same user session.'
+        }
+        Start-Sleep -Seconds 3
+        if (-not (Get-Process -Id $testWatcher.ProcessId -ErrorAction SilentlyContinue)) {
+            throw 'The restarted watcher exited after the upgrade.'
+        }
+        if ($unrelatedProcess.HasExited) {
+            throw 'The upgrade stopped an unrelated PowerShell process.'
+        }
+        Write-Host 'Watcher upgrade restart check: OK'
+    }
     Write-Host 'Major upgrade check: OK'
 
     $downgradeExitCode = Invoke-Msi -Arguments @(
@@ -276,6 +303,10 @@ try {
     }
     Write-Host 'Downgrade prevention check: OK'
 
+    if ($testWatcher) {
+        Stop-Process -Id $testWatcher.ProcessId -ErrorAction Stop
+        $testWatcher = $null
+    }
     $null = Invoke-Msi -Arguments @(
         '/x', $upgradeMetadata.ProductCode, '/qn', '/norestart', '/L*v', "`"$($logPaths[3])`""
     )
@@ -288,6 +319,15 @@ try {
     Write-Host 'Silent uninstall and user-data preservation checks: OK'
     $testSucceeded = $true
 } finally {
+    if ($testWatcher) {
+        Stop-Process -Id $testWatcher.ProcessId -ErrorAction SilentlyContinue
+    }
+    if ($unrelatedProcess) {
+        if (-not $unrelatedProcess.HasExited) {
+            Stop-Process -Id $unrelatedProcess.Id -ErrorAction SilentlyContinue
+        }
+        $unrelatedProcess.Dispose()
+    }
     foreach ($productCode in $productCodes | Select-Object -Unique) {
         if (Test-ProductRegistered $productCode) {
             $cleanupLog = Join-Path $tempRoot "CleanupUninstall-$($productCodes.IndexOf($productCode)).log"

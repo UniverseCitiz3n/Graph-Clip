@@ -8,7 +8,7 @@
     InstallerVersion="500"
     Language="1033">
     <SummaryInformation Description="GraphClip Microsoft Graph clipboard helper" />
-    <MajorUpgrade DowngradeErrorMessage="A newer version of GraphClip is already installed." />
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of GraphClip is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <Icon Id="GraphClipIcon" SourceFile="$(var.SourceDir)\GraphClip.ico" />
@@ -19,6 +19,16 @@
     <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLDIR]" After="CostFinalize" />
 
     <Launch Condition="VersionNT64" Message="GraphClip requires 64-bit Windows." />
+
+    <Binary Id="GraphClipRestartBinary" SourceFile="$(var.RestartHelper)" />
+    <CustomAction Id="RestartRunningWatchers" BinaryRef="GraphClipRestartBinary"
+                  ExeCommand="&quot;[INSTALLDIR].&quot;" Execute="commit" Impersonate="no" Return="check" />
+    <CustomAction Id="RestartRunningWatchersNoRollback" BinaryRef="GraphClipRestartBinary"
+                  ExeCommand="&quot;[INSTALLDIR].&quot;" Execute="deferred" Impersonate="no" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="RestartRunningWatchers" After="InstallFiles" Condition="NOT REMOVE AND NOT RollbackDisabled" />
+      <Custom Action="RestartRunningWatchersNoRollback" After="RestartRunningWatchers" Condition="NOT REMOVE AND RollbackDisabled" />
+    </InstallExecuteSequence>
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLDIR" Name="GraphClip" />

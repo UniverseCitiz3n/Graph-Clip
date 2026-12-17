@@ -306,6 +306,13 @@ Describe 'Get-GraphClipTokenStatus' {
         (Get-GraphClipTokenStatus -Token $token -Now $expiry.AddSeconds(-90061)).Countdown | Should -Be '1d 01:01:01'
         (Get-GraphClipTokenStatus -Token (New-FakeJwt -ExtraClaims @{ exp = 'invalid' })).Countdown | Should -Be 'Unavailable'
     }
+
+    It 'exposes delegated scopes only when the scp claim is a string' {
+        (Get-GraphClipTokenStatus -Token (New-FakeJwt -ExtraClaims @{ scp = "User.Read`nGroup.Read.All" })).Scopes |
+            Should -BeExactly 'User.Read Group.Read.All'
+        (Get-GraphClipTokenStatus -Token (New-FakeJwt -ExtraClaims @{ scp = @('not', 'a string') })).Scopes | Should -BeNullOrEmpty
+        (Get-GraphClipTokenStatus -Token 'Bearer opaque').Scopes | Should -BeNullOrEmpty
+    }
 }
 
 Describe 'Tray token status' {
@@ -320,12 +327,24 @@ Describe 'Tray token status' {
                 $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Update-TrayState'
             }, $false)
         Invoke-Expression $update.Extent.Text
+        $updateScopes = $watcher.Find({
+                param($node)
+                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Update-GraphClipScopesMenu'
+            }, $false)
+        Invoke-Expression $updateScopes.Extent.Text
         $script:State = @{ Enabled = $true; Original = $null }
         $script:testStorage = 'User'
         $script:testToken = $null
         function Get-GraphClipTokenStorage { $script:testStorage }
         function Get-MsGraphUserToken { $script:testToken }
         function Get-MsGraphMachineToken { $script:testToken }
+        function Get-GraphClipCachedTokens {
+            param($Scope)
+            foreach ($i in 0..2) {
+                [pscustomobject]@{ VariableName = @('MSGRAPH_TOKEN', 'MSGRAPH_TOKEN_2', 'MSGRAPH_TOKEN_3')[$i]; Token = $script:testSlots[$Scope][$i] }
+            }
+        }
+        $script:testSlots = @{ User = @($null, $null, $null); Machine = @($null, $null, $null) }
 
         $iconOn = [System.Drawing.SystemIcons]::Information
         $iconOff = [System.Drawing.SystemIcons]::Warning
@@ -334,37 +353,165 @@ Describe 'Tray token status' {
         $tenantItem = [System.Windows.Forms.ToolStripMenuItem]::new()
         $upnItem = [System.Windows.Forms.ToolStripMenuItem]::new()
         $expiryItem = [System.Windows.Forms.ToolStripMenuItem]::new()
+        $scopesMenu = [System.Windows.Forms.ToolStripMenuItem]::new('Scopes')
         $statusSeparator = [System.Windows.Forms.ToolStripSeparator]::new()
         $toggleItem = [System.Windows.Forms.ToolStripMenuItem]::new()
         $restoreItem = [System.Windows.Forms.ToolStripMenuItem]::new()
+        $cachedTokensMenu = [System.Windows.Forms.ToolStripMenuItem]::new()
+        $cachedTokenScopesItems = @()
+        $cachedTokenItems = @(1..3 | ForEach-Object {
+                $item = [System.Windows.Forms.ToolStripMenuItem]::new()
+                [void]$cachedTokensMenu.DropDownItems.Add($item)
+                $scopesItem = [System.Windows.Forms.ToolStripMenuItem]::new("Slot $_ scopes")
+                [void]$cachedTokensMenu.DropDownItems.Add($scopesItem)
+                $cachedTokenScopesItems += $scopesItem
+                $item
+            })
         $storageItems = @{
             User    = [System.Windows.Forms.ToolStripMenuItem]::new()
             Machine = [System.Windows.Forms.ToolStripMenuItem]::new()
             Inline  = [System.Windows.Forms.ToolStripMenuItem]::new()
         }
-        $menu.Items.AddRange(@($tenantItem, $upnItem, $expiryItem, $statusSeparator, $toggleItem, $restoreItem))
+        $menu.Items.AddRange(@($tenantItem, $upnItem, $expiryItem, $scopesMenu, $statusSeparator, $toggleItem, $restoreItem, $cachedTokensMenu))
         try {
             Update-TrayState
             $tenantItem.Available | Should -BeFalse
             $notifyIcon.Text | Should -Be 'GraphClip: watching clipboard'
+            $cachedTokensMenu.Text | Should -Be 'Cached tokens (User)'
+            $cachedTokenItems[0].Text | Should -Be 'Slot 1: Empty'
+            $cachedTokenItems[0].Enabled | Should -BeFalse
 
             $upn = ('a' * 110) + '@' + ('b' * 80) + '.com'
             $script:testToken = New-FakeJwt -ExtraClaims @{ upn = $upn }
+            $script:testSlots.User = @("Bearer $script:testToken", 'Bearer opaque', $null)
+            $script:testSlots.Machine = @('Bearer machine', $null, $null)
             Update-TrayState
             $tenantItem.Available | Should -BeTrue
             $upnItem.Text | Should -BeExactly "UPN: $upn"
             $notifyIcon.Text.Length | Should -BeLessOrEqual 127
             $expiryItem.Text | Should -Match '^Token expiration: 0[01]:[0-5]\d:[0-5]\d$'
+            $cachedTokenItems[0].Text | Should -Match ([regex]::Escape($upn))
+            $cachedTokenItems[0].Text | Should -Not -Match 'Bearer'
+            $cachedTokenItems[1].Text | Should -BeExactly 'Slot 2: UPN: Unavailable | Tenant: Unavailable | Expires: Unavailable'
+            $cachedTokenItems[1].Enabled | Should -BeTrue
+            $cachedTokenItems[2].Enabled | Should -BeFalse
+
+            $script:testStorage = 'Machine'
+            Update-TrayState
+            $cachedTokensMenu.Text | Should -Be 'Cached tokens (Machine)'
+            $cachedTokenItems[0].Tag.Token | Should -BeExactly 'Bearer machine'
+            $cachedTokenItems[1].Enabled | Should -BeFalse
 
             $script:testStorage = 'Inline'
             Update-TrayState
             $tenantItem.Available | Should -BeFalse
             $notifyIcon.Text | Should -Be 'GraphClip: watching clipboard'
+            $cachedTokensMenu.Available | Should -BeFalse
+            $cachedTokenItems[0].Tag | Should -BeNullOrEmpty
+
+            $scopes = (1..100 | ForEach-Object { "Scope$_.Read" }) -join ' '
+            $script:testStorage = 'User'
+            $script:testToken = New-FakeJwt -ExtraClaims @{ scp = $scopes }
+            $script:testSlots.User = @(
+                "Bearer $script:testToken",
+                "Bearer $(New-FakeJwt -ExtraClaims @{ scp = 'Other.Read A&B' })",
+                "Bearer $(New-FakeJwt -ExtraClaims @{ scp = 'Third.Read' })"
+            )
+            Update-TrayState
+            $scopesMenu.DropDownItems.Count | Should -Be 100
+            $scopesMenu.DropDownItems[99].Text | Should -BeExactly 'Scope100.Read'
+            $cachedTokenScopesItems[0].DropDownItems.Count | Should -Be 100
+            $cachedTokenScopesItems[1].DropDownItems[0].Text | Should -BeExactly 'Other.Read'
+            $cachedTokenScopesItems[1].DropDownItems[1].Text | Should -BeExactly 'A&&B'
+            $cachedTokenScopesItems[2].DropDownItems[0].Text | Should -BeExactly 'Third.Read'
+            $scopeItem = $scopesMenu.DropDownItems[0]
+            Update-TrayState
+            [object]::ReferenceEquals($scopeItem, $scopesMenu.DropDownItems[0]) | Should -BeTrue
+            $script:testSlots.User[1] = 'Bearer opaque'
+            $script:testSlots.User[2] = $null
+            Update-TrayState
+            $cachedTokenScopesItems[1].DropDownItems.Count | Should -Be 1
+            $cachedTokenScopesItems[1].DropDownItems[0].Text | Should -BeExactly 'Unavailable'
+            $cachedTokenScopesItems[2].Enabled | Should -BeFalse
         } finally {
             $notifyIcon.Dispose()
             $menu.Dispose()
             foreach ($item in $storageItems.Values) { $item.Dispose() }
         }
+    }
+
+    It 'copies the selected bearer token and rejects stale or unavailable slots' {
+        $tokens = $null
+        $errors = $null
+        $watcher = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PSScriptRoot 'GraphClip-Watcher.ps1'), [ref]$tokens, [ref]$errors)
+        $copy = $watcher.Find({
+                param($node)
+                $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Copy-GraphClipCachedToken'
+            }, $false)
+        Invoke-Expression $copy.Extent.Text
+        $script:testStorage = 'User'
+        $script:testCurrentToken = 'Bearer first'
+        $script:testCopied = $null
+        $script:testMessage = $null
+        $script:testClipboardAvailable = $true
+        $notifyIcon = $null
+        function Get-GraphClipTokenStorage { $script:testStorage }
+        function Get-GraphClipCachedTokens {
+            param($Scope)
+            [pscustomobject]@{ VariableName = 'MSGRAPH_TOKEN_2'; Token = $script:testCurrentToken }
+        }
+        function Set-ClipboardTextSafe {
+            param($Text)
+            if (-not $script:testClipboardAvailable) { return $false }
+            $script:testCopied = $Text
+            $true
+        }
+        function Show-GraphClipBalloon { param($Text, $Level, $NotifyIcon) $script:testMessage = $Text }
+        function Update-TrayState {}
+
+        $slot = [pscustomobject]@{ Scope = 'User'; VariableName = 'MSGRAPH_TOKEN_2'; Token = 'Bearer first' }
+        Add-Type -AssemblyName System.Windows.Forms
+        $cachedTokensMenu = [System.Windows.Forms.ToolStripMenuItem]::new()
+        $item = [System.Windows.Forms.ToolStripMenuItem]::new('Slot 2')
+        $item.Tag = $slot
+        [void]$cachedTokensMenu.DropDownItems.Add($item)
+        $cachedTokenItems = @($item)
+        $scopesItem = [System.Windows.Forms.ToolStripMenuItem]::new('Slot 2 scopes')
+        [void]$cachedTokensMenu.DropDownItems.Add($scopesItem)
+        $guard = { param([scriptblock]$Action) & $Action }
+        $event = $watcher.Find({
+                param($node)
+                $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
+                $node.Member.Value -eq 'add_DropDownItemClicked' -and
+                $node.Expression.Extent.Text -eq '$cachedTokensMenu'
+            }, $false)
+        try {
+            Invoke-Expression $event.Extent.Text
+            $item.PerformClick()
+            $script:testCopied | Should -BeExactly 'Bearer first'
+            $script:testCopied = $null
+            $scopesItem.PerformClick()
+            $script:testCopied | Should -BeNullOrEmpty
+        } finally {
+            $cachedTokensMenu.Dispose()
+        }
+        $script:testCopied = $null
+        $script:testCurrentToken = 'Bearer replacement'
+        Copy-GraphClipCachedToken -Slot $slot
+        $script:testCopied | Should -BeNullOrEmpty
+        $script:testMessage | Should -Match 'changed'
+        $script:testCurrentToken = $null
+        Copy-GraphClipCachedToken -Slot $slot
+        $script:testCopied | Should -BeNullOrEmpty
+        $script:testCurrentToken = 'Bearer first'
+        $script:testStorage = 'Machine'
+        Copy-GraphClipCachedToken -Slot $slot
+        $script:testCopied | Should -BeNullOrEmpty
+        $script:testStorage = 'User'
+        $script:testClipboardAvailable = $false
+        Copy-GraphClipCachedToken -Slot $slot
+        $script:testMessage | Should -Match 'Could not write'
     }
 }
 
@@ -420,6 +567,19 @@ Describe 'Token environment cache' {
             $global:GraphClipTestEnvironment.User['MSGRAPH_TOKEN'] | Should -BeExactly 'Bearer existing'
             $global:GraphClipTestEnvironment.Machine.Count | Should -Be 0
         }
+    }
+
+    It 'lists all three slots from only the requested scope' {
+        $global:GraphClipTestEnvironment.User['MSGRAPH_TOKEN_2'] = 'Bearer user'
+        $global:GraphClipTestEnvironment.Machine['MSGRAPH_TOKEN'] = 'Bearer machine'
+        $slots = @(Get-GraphClipCachedTokens -Scope User)
+        $slots.Count | Should -Be 3
+        $slots[0].Token | Should -BeNullOrEmpty
+        $slots[1].VariableName | Should -Be 'MSGRAPH_TOKEN_2'
+        $slots[1].Token | Should -BeExactly 'Bearer user'
+        $slots[2].Token | Should -BeNullOrEmpty
+        (@(Get-GraphClipCachedTokens -Scope Machine))[0].Token | Should -BeExactly 'Bearer machine'
+        { Get-GraphClipCachedTokens -Scope Inline } | Should -Throw
     }
 
     It 'uses the assigned slot in generated commands' {

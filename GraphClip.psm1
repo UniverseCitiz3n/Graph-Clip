@@ -309,6 +309,7 @@ function Get-GraphClipTokenStatus {
         Tenant    = $tenant
         Upn       = $upn
         Countdown = $countdown
+        Scopes    = if ($info -and $info.Scopes -is [string]) { $info.Scopes -replace '[\x00-\x1f\x7f]', ' ' } else { $null }
         ToolTip   = "Tenant Name: $shortTenant`nUPN: $shortUpn`nToken expiration: $expiry"
     }
 }
@@ -530,6 +531,22 @@ function Get-MsGraphUserToken {
 function Get-GraphClipEnvironmentVariable {
     param([string]$Name, [string]$Scope)
     [Environment]::GetEnvironmentVariable($Name, $Scope)
+}
+
+function Get-GraphClipCachedTokens {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet('Machine', 'User')]
+        [string]$Scope
+    )
+
+    foreach ($name in $script:TokenVariableNames) {
+        [pscustomobject]@{
+            VariableName = $name
+            Token        = Get-GraphClipEnvironmentVariable -Name $name -Scope $Scope
+        }
+    }
 }
 
 function Set-GraphClipEnvironmentVariable {
@@ -836,6 +853,6 @@ function Show-GraphClipBalloon {
 #endregion
 
 Export-ModuleMember -Function ConvertFrom-DevToolsRequest, Format-GraphSnippet, Get-JwtInfo, Get-GraphClipTokenStatus, Test-DevToolsRequestText,
-Convert-DevToolsRequest, Get-GraphClipTokenStorage, Set-GraphClipTokenStorage, Get-MsGraphUserToken, Set-MsGraphUserToken,
+Convert-DevToolsRequest, Get-GraphClipTokenStorage, Set-GraphClipTokenStorage, Get-GraphClipCachedTokens, Get-MsGraphUserToken, Set-MsGraphUserToken,
 Get-MsGraphMachineToken, Set-MsGraphMachineToken, Import-MsGraphMachineToken, Invoke-GraphClipConversion,
 Write-GraphClipLog, Show-GraphClipBalloon

@@ -71,7 +71,14 @@ expiration time. The tray menu shows the same details with a live expiration cou
 identifier is the UPN domain, or the tenant ID if no UPN is available; it is not necessarily the
 tenant's display name. Missing claims and opaque tokens are shown as unavailable. Long values may
 be shortened in the Windows tray tooltip but remain complete in the menu. Inline mode does not store
-a token for the tray to display. JWT claims are decoded locally and are not signature-verified.
+a token for the tray to display. Open **Scopes** to see the token's delegated scopes (`scp` claim);
+tokens without that claim show **Unavailable**. JWT claims are decoded locally and are not signature-verified.
+
+The **Cached tokens** tray submenu shows all three slots in the selected Machine or User scope,
+including each token's UPN, tenant and remaining lifetime when available. Select a populated slot
+to copy its complete `Bearer` value, or open the adjacent **Slot N scopes** submenu to see its scopes.
+Clipboard history and other applications may retain or read it.
+Inline mode has no cached-token submenu.
 
 ## Requirements
 
@@ -86,6 +93,8 @@ a token for the tray to display. JWT claims are decoded locally and are not sign
 The MSI installs GraphClip under `C:\Program Files\GraphClip` and adds Start Menu and Startup
 shortcuts to `GraphClip.exe`, a small launcher that starts the GraphClip scripts with PowerShell 7
 without a console window. The tray watcher runs after a user signs in; clipboard access is not run in Session 0.
+During installation or upgrade, running GraphClip watchers are restarted in their respective signed-in user
+sessions, including for silent SYSTEM deployments. Users without a running watcher are not started.
 The installer does not require network access or force a restart.
 
 ```powershell
