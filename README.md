@@ -97,8 +97,6 @@ Inline mode has no cached-token submenu.
 
 ![Cached tokens menu showing two occupied slots and one empty slot](./docs/images/cached-tokens.png)
 
-Screenshots are from the running app in Windows Sandbox using fictitious, unsigned demonstration tokens.
-
 ## Requirements
 
 - Windows 10 version 1809 or later, or Windows 11 (x64).
