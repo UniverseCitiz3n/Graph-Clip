@@ -10,6 +10,8 @@ or with a hotkey, and lets you choose how the bearer token is handled.
 [Report an issue](https://github.com/UniverseCitiz3n/Graph-Clip/issues) ·
 [Apache-2.0 license](./LICENSE)
 
+![GraphClip notification-area menu showing token details and conversion controls](./docs/images/tray-menu.png)
+
 ## Why GraphClip
 
 - **Save time:** copy a request from DevTools and get a clean PowerShell command on your clipboard.
@@ -24,11 +26,24 @@ or with a hotkey, and lets you choose how the bearer token is handled.
 2. Install PowerShell 7 or later, for example with `winget install --id Microsoft.PowerShell`. The machine-wide
    MSI and the Microsoft Store (MSIX) versions are both supported.
 3. Install the MSI. Installation requires administrator or SYSTEM deployment context.
-4. Sign in to Windows. GraphClip starts in the notification area.
-5. Copy a supported Microsoft Graph PowerShell request from browser DevTools. GraphClip converts it and places the result on the clipboard.
+4. Sign in to Windows. GraphClip starts in the notification area. If the icon is hidden, open the
+   notification area's **Show hidden icons** menu.
+5. In browser DevTools, find a Microsoft Graph request in the **Network** tab and copy it as PowerShell.
+   GraphClip converts the supported request and places the result on the clipboard.
+6. Paste the result into PowerShell, review it, and run it when you are ready.
 
-Use the tray menu to turn automatic conversion on or off, convert the current clipboard, restore the original
+Right-click the GraphClip tray icon to turn automatic conversion on or off, convert the current clipboard, restore the original
 clipboard text, choose token storage, open the log, or exit.
+
+For example, a copied request to `https://graph.microsoft.com/v1.0/me` can become:
+
+```powershell
+Invoke-RestMethod -Method Get -Uri "https://graph.microsoft.com/v1.0/me" -Headers @{
+    Authorization = [Environment]::GetEnvironmentVariable('MSGRAPH_TOKEN', 'Machine')
+}
+```
+
+The generated command depends on the request and selected storage mode; tokens can expire and are not refreshed by GraphClip.
 
 ### Optional hotkey
 
@@ -79,6 +94,10 @@ including each token's UPN, tenant and remaining lifetime when available. Select
 to copy its complete `Bearer` value, or open the adjacent **Slot N scopes** submenu to see its scopes.
 Clipboard history and other applications may retain or read it.
 Inline mode has no cached-token submenu.
+
+![Cached tokens menu showing two occupied slots and one empty slot](./docs/images/cached-tokens.png)
+
+Screenshots are from the running app in Windows Sandbox using fictitious, unsigned demonstration tokens.
 
 ## Requirements
 
