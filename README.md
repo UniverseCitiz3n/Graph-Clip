@@ -48,21 +48,37 @@ Choose a mode from the tray menu. The selection is saved per user in
 
 | Mode | Generated command | Storage | Admin rights |
 |---|---|---|---|
-| **Machine** (default) | Reads `MSGRAPH_TOKEN` from the machine environment | Machine environment variable | Required to set |
-| **User** | Reads `MSGRAPH_TOKEN` from the user environment | User environment variable | Not required |
+| **Machine** (default) | Reads the token's machine environment variable | Machine environment variables | Required to set |
+| **User** | Reads the token's user environment variable | User environment variables | Not required |
 | **Inline** | Includes the bearer token directly in the command | Clipboard command only | Not required |
+
+Machine and User each retain up to three distinct tokens, in `MSGRAPH_TOKEN`,
+`MSGRAPH_TOKEN_2`, and `MSGRAPH_TOKEN_3`. Existing `MSGRAPH_TOKEN` values are preserved as
+the first cached token. Each generated command references its token's slot. When a fourth
+distinct token is saved in the same scope, it replaces the oldest token, so older commands
+using that slot will use the replacement token. `MSGRAPH_TOKEN_ORDER` records the slot order.
+Inline mode does not cache tokens.
+Saving a new machine token from a non-elevated session requires a UAC prompt; legacy
+`GraphClip-SetToken` scheduled tasks are not used because they may overwrite the first slot.
 
 Machine environment variables can be read by every local account on the device. Inline mode puts the
 token in the generated clipboard text. Windows Clipboard history may retain the original copied
 request, including its bearer token. Choose the mode that matches your device and account security
 requirements.
 
-For Machine and User storage, hover over the tray icon to see the stored token's UPN and local
+For Machine and User storage, hover over the tray icon to see the most recently stored token's UPN and local
 expiration time. The tray menu shows the same details with a live expiration countdown. The tenant
 identifier is the UPN domain, or the tenant ID if no UPN is available; it is not necessarily the
 tenant's display name. Missing claims and opaque tokens are shown as unavailable. Long values may
 be shortened in the Windows tray tooltip but remain complete in the menu. Inline mode does not store
-a token for the tray to display. JWT claims are decoded locally and are not signature-verified.
+a token for the tray to display. Open **Scopes** to see the token's delegated scopes (`scp` claim);
+tokens without that claim show **Unavailable**. JWT claims are decoded locally and are not signature-verified.
+
+The **Cached tokens** tray submenu shows all three slots in the selected Machine or User scope,
+including each token's UPN, tenant and remaining lifetime when available. Select a populated slot
+to copy its complete `Bearer` value, or open the adjacent **Slot N scopes** submenu to see its scopes.
+Clipboard history and other applications may retain or read it.
+Inline mode has no cached-token submenu.
 
 ## Requirements
 
@@ -77,6 +93,8 @@ a token for the tray to display. JWT claims are decoded locally and are not sign
 The MSI installs GraphClip under `C:\Program Files\GraphClip` and adds Start Menu and Startup
 shortcuts to `GraphClip.exe`, a small launcher that starts the GraphClip scripts with PowerShell 7
 without a console window. The tray watcher runs after a user signs in; clipboard access is not run in Session 0.
+During installation or upgrade, running GraphClip watchers are restarted in their respective signed-in user
+sessions, including for silent SYSTEM deployments. Users without a running watcher are not started.
 The installer does not require network access or force a restart.
 
 ```powershell

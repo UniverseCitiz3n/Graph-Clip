@@ -5,7 +5,7 @@
 .DESCRIPTION
     Listens for clipboard changes (WM_CLIPBOARDUPDATE, no polling). When the new text is a Microsoft Graph
     DevTools request it is replaced with a clean Invoke-RestMethod snippet. Depending on the token storage
-    setting the bearer token is stored in the machine or user MSGRAPH_TOKEN environment variable, or written
+    setting the bearer token is stored in a machine or user environment variable, or written
     into the snippet. Anything else is left alone.
     Tray menu: enable/disable, convert now, restore the original clipboard text, token storage, open the log, exit.
     Run with: pwsh -NoProfile -STA -WindowStyle Hidden -File GraphClip-Watcher.ps1
@@ -127,6 +127,30 @@ function Set-ClipboardTextSafe {
     $false
 }
 
+function Update-GraphClipScopesMenu {
+    param([System.Windows.Forms.ToolStripMenuItem]$MenuItem, [AllowNull()][string]$Scopes)
+
+    $scopeList = @($Scopes -split '\s+' | Where-Object { $_ })
+    $scopeText = $scopeList -join ' '
+    if ($MenuItem.Tag -ceq $scopeText) {
+        return
+    }
+    while ($MenuItem.DropDownItems.Count -gt 0) {
+        $oldItem = $MenuItem.DropDownItems[0]
+        $MenuItem.DropDownItems.RemoveAt(0)
+        $oldItem.Dispose()
+    }
+    if ($scopeList.Count -eq 0) {
+        $scopeList = @('Unavailable')
+    }
+    foreach ($scope in $scopeList) {
+        $scopeItem = [System.Windows.Forms.ToolStripMenuItem]::new($scope.Replace('&', '&&'))
+        $scopeItem.Enabled = $false
+        [void]$MenuItem.DropDownItems.Add($scopeItem)
+    }
+    $MenuItem.Tag = $scopeText
+}
+
 function Update-TrayState {
     $enabled = $script:State.Enabled
     $icon = if ($enabled) {
@@ -154,19 +178,59 @@ function Update-TrayState {
     if ($notifyIcon.Text -cne $tooltip) {
         $notifyIcon.Text = $tooltip
     }
-    foreach ($item in @($tenantItem, $upnItem, $expiryItem, $statusSeparator)) {
+    foreach ($item in @($tenantItem, $upnItem, $expiryItem, $scopesMenu, $statusSeparator)) {
         $item.Visible = $null -ne $status
     }
     if ($status) {
         $tenantItem.Text = "Tenant Name: $($status.Tenant.Replace('&', '&&'))"
         $upnItem.Text = "UPN: $($status.Upn.Replace('&', '&&'))"
         $expiryItem.Text = "Token expiration: $($status.Countdown)"
+        Update-GraphClipScopesMenu -MenuItem $scopesMenu -Scopes $status.Scopes
+    }
+    $cachedTokensMenu.Visible = $storage -ne 'Inline'
+    if ($storage -ne 'Inline') {
+        $cachedTokensMenu.Text = "Cached tokens ($storage)"
+        $slots = @(Get-GraphClipCachedTokens -Scope $storage)
+        for ($i = 0; $i -lt $cachedTokenItems.Count; $i++) {
+            $item = $cachedTokenItems[$i]
+            $slot = $slots[$i]
+            $slotStatus = Get-GraphClipTokenStatus -Token $slot.Token
+            $item.Enabled = $null -ne $slotStatus
+            $cachedTokenScopesItems[$i].Enabled = $null -ne $slotStatus
+            if ($slotStatus) {
+                $item.Text = "Slot $($i + 1): UPN: $($slotStatus.Upn.Replace('&', '&&')) | Tenant: $($slotStatus.Tenant.Replace('&', '&&')) | Expires: $($slotStatus.Countdown)"
+                $item.Tag = [pscustomobject]@{ Scope = $storage; VariableName = $slot.VariableName; Token = $slot.Token }
+                Update-GraphClipScopesMenu -MenuItem $cachedTokenScopesItems[$i] -Scopes $slotStatus.Scopes
+            } else {
+                $item.Text = "Slot $($i + 1): Empty"
+                $item.Tag = $null
+            }
+        }
+    } else {
+        foreach ($item in $cachedTokenItems) { $item.Tag = $null }
     }
     $toggleItem.Checked = $enabled
     $restoreItem.Enabled = $null -ne $script:State.Original
     foreach ($mode in $storageItems.Keys) {
         $storageItems[$mode].Checked = $mode -eq $storage
     }
+}
+
+function Copy-GraphClipCachedToken {
+    param([Parameter(Mandatory)][pscustomobject]$Slot)
+
+    $current = @(Get-GraphClipCachedTokens -Scope $Slot.Scope | Where-Object { $_.VariableName -ceq $Slot.VariableName })
+    if ((Get-GraphClipTokenStorage) -ne $Slot.Scope -or $current.Count -ne 1 -or
+        [string]::IsNullOrWhiteSpace($current[0].Token) -or $current[0].Token -cne $Slot.Token) {
+        Show-GraphClipBalloon -Text 'The cached token changed. Select it again from the tray menu.' -Level Warning -NotifyIcon $notifyIcon
+        Update-TrayState
+        return
+    }
+    if (-not (Set-ClipboardTextSafe -Text $current[0].Token)) {
+        Show-GraphClipBalloon -Text 'Could not write to the clipboard (locked by another app).' -Level Error -NotifyIcon $notifyIcon
+        return
+    }
+    Show-GraphClipBalloon -Text 'Cached token copied to the clipboard.' -NotifyIcon $notifyIcon
 }
 
 function Invoke-ClipboardConversion {
@@ -210,6 +274,7 @@ $menu = [System.Windows.Forms.ContextMenuStrip]::new()
 $tenantItem = [System.Windows.Forms.ToolStripMenuItem]::new()
 $upnItem = [System.Windows.Forms.ToolStripMenuItem]::new()
 $expiryItem = [System.Windows.Forms.ToolStripMenuItem]::new()
+$scopesMenu = [System.Windows.Forms.ToolStripMenuItem]::new('Scopes')
 foreach ($item in @($tenantItem, $upnItem, $expiryItem)) {
     $item.Enabled = $false
 }
@@ -218,6 +283,18 @@ $toggleItem = [System.Windows.Forms.ToolStripMenuItem]::new('Convert automatical
 $toggleItem.CheckOnClick = $true
 $convertNowItem = [System.Windows.Forms.ToolStripMenuItem]::new('Convert clipboard now')
 $restoreItem = [System.Windows.Forms.ToolStripMenuItem]::new('Restore original clipboard text')
+$cachedTokensMenu = [System.Windows.Forms.ToolStripMenuItem]::new('Cached tokens')
+$cachedTokenScopesItems = @()
+$cachedTokenItems = @(1..3 | ForEach-Object {
+        $item = [System.Windows.Forms.ToolStripMenuItem]::new("Slot $_`: Empty")
+        $item.Enabled = $false
+        [void]$cachedTokensMenu.DropDownItems.Add($item)
+        $scopesItem = [System.Windows.Forms.ToolStripMenuItem]::new("Slot $_ scopes")
+        $scopesItem.Enabled = $false
+        [void]$cachedTokensMenu.DropDownItems.Add($scopesItem)
+        $cachedTokenScopesItems += $scopesItem
+        $item
+    })
 $storageMenu = [System.Windows.Forms.ToolStripMenuItem]::new('Token storage')
 $storageItems = [ordered]@{
     Machine = [System.Windows.Forms.ToolStripMenuItem]::new('Machine environment variable')
@@ -230,7 +307,7 @@ foreach ($mode in $storageItems.Keys) {
 }
 $logItem = [System.Windows.Forms.ToolStripMenuItem]::new('Open log')
 $exitItem = [System.Windows.Forms.ToolStripMenuItem]::new('Exit')
-$menu.Items.AddRange(@($tenantItem, $upnItem, $expiryItem, $statusSeparator, $toggleItem, $convertNowItem, $restoreItem, $storageMenu, [System.Windows.Forms.ToolStripSeparator]::new(), $logItem, $exitItem))
+$menu.Items.AddRange(@($tenantItem, $upnItem, $expiryItem, $scopesMenu, $statusSeparator, $toggleItem, $convertNowItem, $restoreItem, $cachedTokensMenu, $storageMenu, [System.Windows.Forms.ToolStripSeparator]::new(), $logItem, $exitItem))
 
 $notifyIcon = [System.Windows.Forms.NotifyIcon]::new()
 $notifyIcon.ContextMenuStrip = $menu
@@ -289,6 +366,12 @@ $restoreItem.add_Click({
                 Show-GraphClipBalloon -Text 'Original clipboard text restored.' -NotifyIcon $notifyIcon
             }
             Update-TrayState
+        }
+    })
+$cachedTokensMenu.add_DropDownItemClicked({
+        param($menuSource, $clickArgs)
+        if ($cachedTokenItems -contains $clickArgs.ClickedItem) {
+            & $guard { Copy-GraphClipCachedToken -Slot $clickArgs.ClickedItem.Tag }
         }
     })
 $storageMenu.add_DropDownItemClicked({

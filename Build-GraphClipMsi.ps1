@@ -150,6 +150,14 @@ try {
     }
     Write-Host 'Launcher build: OK'
 
+    $restartPath = Join-Path $staging 'GraphClipRestart.exe'
+    $restartOutput = & $csc /nologo /target:exe /platform:x64 /optimize+ /warnaserror+ "/out:$restartPath" `
+        /reference:System.Management.dll (Join-Path $PSScriptRoot 'installer\GraphClipRestart.cs') 2>&1
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $restartPath -PathType Leaf)) {
+        throw "Watcher restart helper build failed with exit code $LASTEXITCODE.`n$($restartOutput -join [Environment]::NewLine)"
+    }
+    Write-Host 'Watcher restart helper build: OK'
+
     $outputPath = [IO.Path]::GetFullPath($OutputDir)
     $null = New-Item -ItemType Directory -Path $outputPath -Force
     $msiPath = Join-Path $outputPath "GraphClip-Setup-$version.msi"
@@ -159,6 +167,7 @@ try {
         '-arch', 'x64',
         '-d', "ProductVersion=$version",
         '-d', "SourceDir=$stagingRoot",
+        '-d', "RestartHelper=$restartPath",
         '-o', $msiPath
     )
     & $WixPath @wixArgs
